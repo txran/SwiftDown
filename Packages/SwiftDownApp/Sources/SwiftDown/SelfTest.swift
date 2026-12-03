@@ -1233,6 +1233,188 @@ enum SelfTest {
             check("PV 真实点击：样例文档打开成功", false)
         }
 
+        // 9.7.7 表格就地编辑：点格子改格子，不再整块变回 `| a | b |`
+        //
+        // 表格和别的块不一样：它的「渲染位置 ↔ 源位置」能精确到单元格，
+        // 所以不必退回整块源码——点哪一格改哪一格，表格本身始终是排版后的样子。
+        // 这里验两件事：映射准不准（点得中），写回会不会连累别的格子（不毁表）。
+        let tableSample = "| 名称 | 说明 |\n| :--- | ---: |\n| alpha | **粗** 和 `code` |\n| beta | 含 \\| 竖线 |\n"
+        let cellMap = PreviewTableCellMap.build(tableSample)
+        check("PV 表格：列数按表头算", cellMap.columnCount == 2, "\(cellMap.columnCount)")
+        check("PV 表格：表头 + 2 行 = 6 格", cellMap.cells.count == 6, "\(cellMap.cells.count)")
+
+        func tableCellText(_ row: Int, _ column: Int) -> String? {
+            guard let cell = cellMap.cell(row: row, column: column) else { return nil }
+            return (tableSample as NSString).substring(with: cell.range)
+        }
+        check("PV 表格：表头格子区间对上",
+              tableCellText(-1, 0) == "名称" && tableCellText(-1, 1) == "说明",
+              "\(tableCellText(-1, 0) ?? "nil") / \(tableCellText(-1, 1) ?? "nil")")
+        check("PV 表格：格子区间只含内容（行内标记跟着一起）",
+              tableCellText(0, 1) == "**粗** 和 `code`", tableCellText(0, 1) ?? "nil")
+        check("PV 表格：转义的 \\| 不把一格切成两格",
+              tableCellText(1, 1) == "含 \\| 竖线" && cellMap.cell(row: 1, column: 2) == nil,
+              tableCellText(1, 1) ?? "nil")
+
+        if let alphaCell = cellMap.cell(row: 0, column: 0) {
+            let replaced = (tableSample as NSString).replacingCharacters(in: alphaCell.range,
+                                                                        with: "ALPHA")
+            check("PV 表格：替换一格后别的行、对齐空白原样不动",
+                  replaced == "| 名称 | 说明 |\n| :--- | ---: |\n| ALPHA | **粗** 和 `code` |\n| beta | 含 \\| 竖线 |\n",
+                  replaced.replacingOccurrences(of: "\n", with: "⏎"))
+        } else {
+            check("PV 表格：找得到 alpha 这一格", false)
+        }
+
+        // 不是合法表格（没有分隔行）时按「第一行是表头」兜底，别整块点不动
+        let looseCells = PreviewTableCellMap.build("a | b\nc | d")
+        check("PV 表格：没有分隔行也能切格子",
+              looseCells.columnCount == 2 && looseCells.cells.count == 4,
+              "\(looseCells.columnCount) 列 / \(looseCells.cells.count) 格")
+
+        // 端到端：真的点一下第 1 个数据格，改字，看文档里只有这一格变了
+        let tableFile = tempDirectory.appendingPathComponent("pv-table.md")
+        try? ("# 表格\n\n" + tableSample).write(to: tableFile, atomically: true, encoding: .utf8)
+        let tableWorkspace = Workspace(settings: settings, restoreSessionOnInit: false)
+        tableWorkspace.open(url: tableFile)
+        for _ in 0..<30 {
+            if tableWorkspace.activeTab?.ast.blocks.count ?? 0 >= 2 { break }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        if let tableTab = tableWorkspace.activeTab,
+           let tableBlock = tableTab.ast.blocks.first(where: {
+               if case .table = $0 { return true } else { return false }
+           }) {
+            if case .table(let header, let rows, _) = tableBlock {
+                check("PV 表格：映射列数与 AST 表头一致",
+                      cellMap.columnCount == header.count, "\(cellMap.columnCount) vs \(header.count)")
+                check("PV 表格：映射行数与 AST 数据行一致", rows.count == 2, "\(rows.count) 行")
+            }
+
+            let tableHost = NSHostingView(rootView: PreviewView(tab: tableTab, bodySize: 15))
+            let tableSize = NSSize(width: 900, height: 600)
+            tableHost.frame = NSRect(origin: .zero, size: tableSize)
+            let tableWindow = NSWindow(contentRect: NSRect(origin: .zero, size: tableSize),
+                                       styleMask: [.titled], backing: .buffered, defer: false)
+            tableWindow.contentView = tableHost
+            tableHost.layoutSubtreeIfNeeded()
+            try? await Task.sleep(nanoseconds: 500_000_000)
+
+            // 表格格子关掉了悬停底色，正好拿来和「正文块的点击层」区分
+            let layers = Self.collectViews(PreviewClickLayerView.self, in: tableHost)
+                .filter { !$0.showsTint }
+                .sorted { a, b in
+                    let ra = a.convert(a.bounds, to: tableHost)
+                    let rb = b.convert(b.bounds, to: tableHost)
+                    if abs(ra.minY - rb.minY) > 1 { return ra.minY < rb.minY }
+                    return ra.minX < rb.minX
+                }
+            check("PV 表格：每个格子各有一个点击层", layers.count == 6, "\(layers.count) 个")
+
+            func tapCell(_ layer: PreviewClickLayerView) {
+                let inWindow = layer.convert(CGPoint(x: max(3, layer.bounds.midX),
+                                                     y: max(3, layer.bounds.midY)), to: nil)
+                guard let event = NSEvent.mouseEvent(with: .leftMouseDown,
+                                                     location: inWindow,
+                                                     modifierFlags: [],
+                                                     timestamp: ProcessInfo.processInfo.systemUptime,
+                                                     windowNumber: tableWindow.windowNumber,
+                                                     context: nil,
+                                                     eventNumber: 0,
+                                                     clickCount: 1,
+                                                     pressure: 1) else { return }
+                layer.mouseDown(with: event)
+            }
+
+            if layers.count == 6 {
+                tapCell(layers[2])          // 表头两格之后 → 第 1 个数据格
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
+
+            let cellEditors = Self.collectViews(NSTextView.self, in: tableHost).filter { $0.isEditable }
+            check("PV 表格：点格子后只出现一个编辑器", cellEditors.count == 1, "\(cellEditors.count) 个")
+            check("PV 表格：编辑器里就是这一格的原文",
+                  cellEditors.first?.string == "alpha", cellEditors.first?.string ?? "nil")
+            check("PV 表格：点格子不会退回整块源码（没有块级编辑器）",
+                  Self.collectViews(LivePreviewTextView.self, in: tableHost).isEmpty,
+                  "出现了块级编辑器")
+            check("PV 表格：还没提交时文档没被改", tableTab.text.contains("| alpha |"),
+                  tableTab.text.replacingOccurrences(of: "\n", with: "⏎"))
+
+            if let cellEditor = cellEditors.first {
+                cellEditor.string = "ALPHA"
+                cellEditor.delegate?.textDidChange?(Notification(name: NSText.didChangeNotification,
+                                                                 object: cellEditor))
+                tableWindow.makeFirstResponder(nil)   // 失焦 = 提交
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                check("PV 表格：改完的字写回了这一格",
+                      tableTab.text.contains("| ALPHA |"),
+                      tableTab.text.replacingOccurrences(of: "\n", with: "⏎"))
+                check("PV 表格：别的格子没被连累",
+                      tableTab.text.contains("| beta | 含 \\| 竖线 |"),
+                      tableTab.text.replacingOccurrences(of: "\n", with: "⏎"))
+                check("PV 表格：提交后编辑器收起来了",
+                      Self.collectViews(NSTextView.self, in: tableHost).allSatisfy { !$0.isEditable },
+                      "还有可编辑文本视图")
+            }
+
+            // 视觉回归：编辑态 vs 渲染态，文字位置必须一模一样（差一点就是「跳了一下」）
+            let probeHeader: [[InlineNode]] = [[.text("名称")], [.text("说明")]]
+            let probeRows: [[[InlineNode]]] = [[[.text("alpha")], [.text("粗体")]],
+                                               [[.text("beta")], [.text("普通")]]]
+            let renderProbe = NSHostingView(rootView: TableView(header: probeHeader,
+                                                               rows: probeRows,
+                                                               bodySize: 15))
+            renderProbe.frame = NSRect(x: 0, y: 0, width: 520, height: 140)
+            renderProbe.layoutSubtreeIfNeeded()
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            snapshotView(renderProbe, to: "/tmp/swiftdown-table-render.png",
+                         size: NSSize(width: 520, height: 140))
+
+            let editProbe = NSHostingView(rootView: TableView(header: probeHeader,
+                                                             rows: probeRows,
+                                                             bodySize: 15,
+                                                             focus: TableCellFocus(row: 0, column: 0),
+                                                             editorText: "alpha",
+                                                             editorCaret: 0,
+                                                             onTapCell: { _, _, _ in },
+                                                             onEditorChange: { _ in }))
+            editProbe.frame = NSRect(x: 0, y: 0, width: 520, height: 140)
+            editProbe.layoutSubtreeIfNeeded()
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            snapshotView(editProbe, to: "/tmp/swiftdown-table-edit.png",
+                         size: NSSize(width: 520, height: 140))
+            // 编辑时格子里换成的是编辑器，但格子的宽高仍由渲染态的文字撑着
+            // （Text 只是 opacity 0，没有拿掉）——整表尺寸必须一模一样，否则点一下会跳
+            check("PV 表格：编辑态与渲染态整表尺寸一致（点下去不跳）",
+                  abs(renderProbe.fittingSize.height - editProbe.fittingSize.height) < 1
+                    && abs(renderProbe.fittingSize.width - editProbe.fittingSize.width) < 1,
+                  String(format: "渲染 %.1f×%.1f / 编辑 %.1f×%.1f",
+                         renderProbe.fittingSize.width, renderProbe.fittingSize.height,
+                         editProbe.fittingSize.width, editProbe.fittingSize.height))
+
+            // 按键映射：Tab 换格、Shift-Tab 回转、Enter 提交、Esc 取消，别的键不能吞
+            let keyProbe = PreviewCellTextView(frame: NSRect(x: 0, y: 0, width: 120, height: 24))
+            var keyLog: [String] = []
+            keyProbe.onMoveSibling = { keyLog.append($0 ? "next" : "prev") }
+            keyProbe.onSubmit = { keyLog.append("submit") }
+            keyProbe.onCancel = { keyLog.append("cancel") }
+            check("PV 表格：Tab 交给换格",
+                  keyProbe.handleKey(48, shift: false) && keyLog == ["next"], "\(keyLog)")
+            keyProbe.handleKey(48, shift: true)
+            check("PV 表格：Shift-Tab 往回转", keyLog == ["next", "prev"], "\(keyLog)")
+            check("PV 表格：Enter 提交", keyProbe.handleKey(36, shift: false) && keyLog.last == "submit",
+                  "\(keyLog)")
+            check("PV 表格：Esc 取消", keyProbe.handleKey(53, shift: false) && keyLog.last == "cancel",
+                  "\(keyLog)")
+            check("PV 表格：普通字母不被截走（要能打字）", !keyProbe.handleKey(0, shift: false),
+                  "字母键被吞了")
+
+            tableWindow.contentView = nil
+        } else {
+            check("PV 表格：样例文档打开成功", false)
+        }
+
         // 9.7.6 悬停闪跳：悬停不许回 SwiftUI 改状态，光标靠 cursor rect 声明
         //
         // 症状：鼠标停在表格上，光标在「箭头 / I 形」之间高频闪跳。

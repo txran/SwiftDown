@@ -50,8 +50,22 @@ struct PreviewView: View {
     @StateObject private var editorHeight = LocalState<CGFloat>(20)
     /// 内容区宽度：把点击位置换算成字符下标要用它
     @StateObject private var contentWidth = LocalState<CGFloat>(600)
+    /// 正在就地编辑的**表格单元格**。表格不进块级编辑——整块变回 `| a | b |` 正是要避免的。
+    @StateObject private var cellSession = LocalState<TableCellSession?>(nil)
+    /// 单元格草稿（同样不走 `@Published`，按键不触发整页重算）
+    @StateObject private var cellDraft = LocalState(PreviewDraftBox())
 
     @Environment(\.undoManager) private var undoManager
+
+    struct TableCellSession {
+        let blockLine: Int
+        let row: Int
+        let column: Int
+        /// 要替换的绝对区间：这一格的内容（两侧空白与 `|` 都留在原地）
+        let range: NSRange
+        let source: String
+        let caret: Int
+    }
 
     struct EditSession {
         let line: Int
@@ -78,7 +92,10 @@ struct PreviewView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .textBackgroundColor))
-        .onDisappear { commitActive() }
+        .onDisappear {
+            commitActive()
+            commitCell()
+        }
     }
 
     private var content: some View {
@@ -149,6 +166,24 @@ struct PreviewView: View {
             // 编辑态要看起来和渲染态是同一个东西，只是多了个光标。
             // 上留白必须和 BlockView 里的标题一致，否则点下去整页会往上跳一截。
             .padding(.top, topSpacing(for: block))
+        } else if case .table(let header, let rows, _) = block {
+            // 表格不进块级编辑：点格子就改格子，整张表始终是排版后的样子。
+            // 这也是唯一能把 `| a | b |` 这层源码彻底藏住的方案——
+            // 表格的「渲染位置 ↔ 源位置」映射可以精确到单元格，不必退回整块。
+            TableView(header: header,
+                      rows: rows,
+                      bodySize: bodySize,
+                      focus: focusedCell(in: block),
+                      editorText: cellDraft.value.text,
+                      editorCaret: cellSession.value?.caret ?? 0,
+                      onTapCell: tab.canEdit ? { focus, point, size in
+                          beginCell(in: block, at: focus, point: point, size: size)
+                      } : nil,
+                      onEditorChange: { cellDraft.value.text = $0 },
+                      onEditorSubmit: { commitCell() },
+                      onEditorCancel: { cancelCell() },
+                      onEditorMove: { forward in moveCell(from: block.sourceLine, forward: forward) },
+                      onEditorEnd: { commitCell() })
         } else {
             BlockView(block: block,
                       baseDirectory: tab.url.deletingLastPathComponent(),
@@ -161,7 +196,9 @@ struct PreviewView: View {
                 .overlay {
                     if !isCodeBlock(block) {
                         PreviewClickLayer(isInteractive: tab.canEdit,
-                                          onTap: { point in handleTap(block, next: next, at: point) })
+                                          onTap: { point, _ in
+                                              handleTap(block, next: next, at: point)
+                                          })
                     }
                 }
         }
@@ -208,6 +245,7 @@ struct PreviewView: View {
                            caretOverride: Int? = nil) {
         guard tab.canEdit else { return }
         if let session = editing.value, session.line == block.sourceLine { return }
+        commitCell()
         commitActive()
 
         let map = PreviewSourceMap(text: tab.text)
@@ -269,22 +307,150 @@ struct PreviewView: View {
 
         guard tab.replaceText(in: range, with: inserted) else { return }
 
-        // 纯预览模式没有编辑器，`NSTextView` 不会替我们登记撤销，自己补一步。
-        // 拆分模式下走的是编辑器自己的编辑路径，撤销已由它处理。
-        if tab.editorBridge == nil, let undoManager {
-            let newRange = NSRange(location: range.location,
-                                   length: (inserted as NSString).length)
-            undoManager.registerUndo(withTarget: tab) { target in
-                Task { @MainActor in
-                    _ = target.replaceText(in: newRange, with: original)
-                }
+        registerPreviewUndo(range: range, inserted: inserted, original: original)
+    }
+
+    /// 纯预览模式没有编辑器，`NSTextView` 不会替我们登记撤销，自己补一步。
+    /// 拆分模式下走的是编辑器自己的编辑路径，撤销已由它处理。
+    private func registerPreviewUndo(range: NSRange, inserted: String, original: String) {
+        guard tab.editorBridge == nil, let undoManager else { return }
+        let newRange = NSRange(location: range.location,
+                               length: (inserted as NSString).length)
+        undoManager.registerUndo(withTarget: tab) { target in
+            Task { @MainActor in
+                _ = target.replaceText(in: newRange, with: original)
             }
-            undoManager.setActionName("编辑预览")
         }
+        undoManager.setActionName("编辑预览")
     }
 
     private func cancelActive() {
         editing.value = nil
+    }
+
+    // MARK: - 表格单元格就地编辑
+
+    private func focusedCell(in block: BlockNode) -> TableCellFocus? {
+        guard let session = cellSession.value,
+              session.blockLine == block.sourceLine else { return nil }
+        return TableCellFocus(row: session.row, column: session.column)
+    }
+
+    /// 表格块 → （单元格映射, 块的绝对区间）。
+    /// 每次都从当前文本重算：刚提交过一格的话，区间已经变了。
+    private func tableMap(forLine line: Int) -> (map: PreviewTableCellMap, range: NSRange)? {
+        let blocks = tab.ast.blocks
+        guard let index = blocks.firstIndex(where: { $0.sourceLine == line }) else { return nil }
+        let nextLine = index + 1 < blocks.count ? blocks[index + 1].sourceLine : nil
+        let sourceMap = PreviewSourceMap(text: tab.text)
+        guard let range = sourceMap.range(startLine: line, nextBlockLine: nextLine) else { return nil }
+        return (PreviewTableCellMap.build(sourceMap.text(in: range)), range)
+    }
+
+    private func beginCell(in block: BlockNode,
+                           at focus: TableCellFocus,
+                           point: CGPoint,
+                           size: CGSize) {
+        guard tab.canEdit else { return }
+        commitActive()
+        commitCell()
+        focusCell(blockLine: block.sourceLine,
+                  row: focus.row, column: focus.column,
+                  point: point, size: size)
+    }
+
+    /// 进入某个单元格。给了落点就按落点定光标（点哪改哪），否则放在开头。
+    private func focusCell(blockLine: Int,
+                           row: Int,
+                           column: Int,
+                           point: CGPoint? = nil,
+                           size: CGSize? = nil,
+                           caret: Int = 0) {
+        guard let (map, blockRange) = tableMap(forLine: blockLine),
+              let cell = map.cell(row: row, column: column) else { return }
+        let ns = tab.text as NSString
+        let absolute = NSRange(location: blockRange.location + cell.range.location,
+                               length: cell.range.length)
+        guard NSMaxRange(absolute) <= ns.length else { return }
+        let source = ns.substring(with: absolute)
+
+        var target = caret
+        if let point, let size, size.width > 24 {
+            let appearance = PreviewLiveStyler.Appearance(fontSize: bodySize - 0.5, bold: row < 0)
+            let attributed = PreviewLiveStyler.attributed(PreviewInlineMap.build(source),
+                                                          appearance: appearance)
+            let padding = TableView.cellPadding
+            target = PreviewTextMetrics.caretIndex(
+                attributed,
+                width: size.width - padding.width * 2,
+                at: CGPoint(x: point.x - padding.width, y: point.y - padding.height))
+        }
+        target = min(max(0, target), (source as NSString).length)
+
+        cellDraft.value.text = source
+        cellSession.value = TableCellSession(blockLine: blockLine,
+                                             row: row,
+                                             column: column,
+                                             range: absolute,
+                                             source: source,
+                                             caret: target)
+    }
+
+    private func commitCell() {
+        guard let session = cellSession.value else { return }
+        cellSession.value = nil
+        guard cellDraft.value.text != session.source else { return }
+
+        let inserted = escapedCellText(cellDraft.value.text)
+        let ns = tab.text as NSString
+        // 和块级编辑同一条保险：编辑期间别处改过这一格就放弃写入
+        guard NSMaxRange(session.range) <= ns.length,
+              ns.substring(with: session.range) == session.source else { return }
+        guard tab.replaceText(in: session.range, with: inserted) else { return }
+        registerPreviewUndo(range: session.range, inserted: inserted, original: session.source)
+    }
+
+    private func cancelCell() {
+        cellSession.value = nil
+    }
+
+    /// Tab / Shift-Tab：提交当前格，光标跳到相邻格
+    private func moveCell(from blockLine: Int, forward: Bool) {
+        guard let session = cellSession.value else { return }
+        let row = session.row
+        let column = session.column
+        commitCell()
+        guard let (map, _) = tableMap(forLine: blockLine),
+              let next = map.neighbor(row: row, column: column, forward: forward) else { return }
+        // 光标落到末尾：Tab 过来通常是接着往下改，从头插字还要先按一下 End
+        focusCell(blockLine: blockLine, row: next.row, column: next.column, caret: Int.max)
+    }
+
+    /// 单元格里的 `|` 会把一行切成两格、换行会直接断表——裸写回去就毁结构了。
+    /// 转义成 `\|`、换行压成空格之后，渲染出来仍然是原样，用户看不出差别。
+    private func escapedCellText(_ text: String) -> String {
+        var result = ""
+        result.reserveCapacity(text.count)
+        var index = text.startIndex
+        while index < text.endIndex {
+            let char = text[index]
+            if char == "\\" {
+                result.append(char)
+                index = text.index(after: index)
+                if index < text.endIndex {
+                    result.append(text[index])
+                    index = text.index(after: index)
+                }
+                continue
+            }
+            switch char {
+            case "|": result += "\\|"
+            case "\n", "\r": result += " "
+            default: result.append(char)
+            }
+            index = text.index(after: index)
+        }
+        return result
     }
 
     // MARK: - 外观
@@ -497,23 +663,52 @@ struct ListView: View {
 
 // MARK: - 表格
 
+/// 表格里正在编辑的格子（`row == -1` 是表头）
+struct TableCellFocus: Equatable {
+    let row: Int
+    let column: Int
+}
+
 struct TableView: View {
     let header: [[InlineNode]]
     let rows: [[[InlineNode]]]
     let bodySize: CGFloat
+
+    /// 哪个格子正在就地编辑；nil = 全部是渲染态
+    var focus: TableCellFocus? = nil
+    var editorText: String = ""
+    var editorCaret: Int = 0
+    /// 点格子：`(格子, 格内落点, 格子尺寸)`。
+    /// 给了才可点——引用块里嵌套的表格传 nil，那边点一下走整块的块级编辑。
+    var onTapCell: ((TableCellFocus, CGPoint, CGSize) -> Void)? = nil
+    var onEditorChange: ((String) -> Void)? = nil
+    var onEditorSubmit: () -> Void = {}
+    var onEditorCancel: () -> Void = {}
+    var onEditorMove: (Bool) -> Void = { _ in }
+    var onEditorEnd: () -> Void = {}
+
+    /// 单元格内边距：编辑器要照着这个量做左右/上下对齐，
+    /// 不然点进格子文字会挪位（观感上就是「切进了编辑模式」）。
+    static let cellPadding = NSSize(width: 10, height: 6)
+
+    private var headerFill: Color {
+        Color(nsColor: .quaternaryLabelColor).opacity(0.35)
+    }
 
     var body: some View {
         let columnCount = max(header.count, rows.map(\.count).max() ?? 0)
         Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
             GridRow {
                 ForEach(0..<columnCount, id: \.self) { column in
-                    cell(header.indices.contains(column) ? header[column] : [], isHeader: true)
+                    cell(header.indices.contains(column) ? header[column] : [],
+                         row: -1, column: column)
                 }
             }
-            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+            ForEach(Array(rows.enumerated()), id: \.offset) { rowIndex, row in
                 GridRow {
                     ForEach(0..<columnCount, id: \.self) { column in
-                        cell(row.indices.contains(column) ? row[column] : [], isHeader: false)
+                        cell(row.indices.contains(column) ? row[column] : [],
+                             row: rowIndex, column: column)
                     }
                 }
             }
@@ -526,19 +721,42 @@ struct TableView: View {
         .padding(.vertical, 2)
     }
 
-    private func cell(_ inlines: [InlineNode], isHeader: Bool) -> some View {
-        Text(InlineRenderer.attributed(inlines, size: bodySize - 0.5))
+    private func cell(_ inlines: [InlineNode], row: Int, column: Int) -> some View {
+        let isHeader = row < 0
+        let isEditing = focus?.row == row && focus?.column == column
+        return Text(InlineRenderer.attributed(inlines, size: bodySize - 0.5))
             .fontWeight(isHeader ? .semibold : .regular)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(isHeader
-                        ? Color(nsColor: .quaternaryLabelColor).opacity(0.35)
-                        : Color.clear)
+            .padding(.horizontal, Self.cellPadding.width)
+            .padding(.vertical, Self.cellPadding.height)
+            // 编辑时只把文字藏起来、**不拿掉**：格子的宽高仍由渲染态决定，
+            // 这样点进格子不会让整张表重排列宽（也不会有一次视觉跳动）。
+            .opacity(isEditing ? 0 : 1)
+            .background(isHeader ? headerFill : Color.clear)
             .overlay(
                 Rectangle()
                     .stroke(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.5)
             )
+            .overlay {
+                if isEditing {
+                    PreviewCellEditor(text: editorText,
+                                      appearance: .init(fontSize: bodySize - 0.5, bold: isHeader),
+                                      caretIndex: editorCaret,
+                                      onTextChange: { onEditorChange?($0) },
+                                      onSubmit: onEditorSubmit,
+                                      onCancel: onEditorCancel,
+                                      onMoveSibling: onEditorMove,
+                                      onEndEditing: onEditorEnd)
+                } else if let onTapCell {
+                    // 表格格子关掉悬停底色：格子本来就有边框，每格再亮一块太脏；
+                    // 光标形状（I 形）已经说明「这里能点」。
+                    PreviewClickLayer(isInteractive: true,
+                                      cursor: .iBeam,
+                                      showsTint: false) { point, size in
+                        onTapCell(TableCellFocus(row: row, column: column), point, size)
+                    }
+                }
+            }
     }
 }
 

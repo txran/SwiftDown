@@ -20,7 +20,15 @@ import SwiftUI
 /// 这个环最难自己停下来），重绘还会让 SwiftUI 的悬停命中测试踩到半途失效的响应者。
 final class PreviewClickLayerView: NSView {
 
-    var onTap: ((CGPoint) -> Void)?
+    /// 点击回调：位置（左上原点）与这一层自己的尺寸。
+    /// 表格单元格要按尺寸把落点换算成字符下标，所以尺寸一起给，省掉外面再套一层 GeometryReader。
+    var onTap: ((CGPoint, CGSize) -> Void)?
+
+    /// 是否画悬停底色。表格单元格关掉：格子本来就有边框，
+    /// 每格再亮一块会显得很脏（光标形状已经说明「这里能点」）。
+    var showsTint = true {
+        didSet { applyTint() }
+    }
 
     var isInteractive = true {
         didSet {
@@ -94,7 +102,7 @@ final class PreviewClickLayerView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
-        onTap?(point)
+        onTap?(point, bounds.size)
     }
 
     override func updateTrackingAreas() {
@@ -140,7 +148,7 @@ final class PreviewClickLayerView: NSView {
     }
 
     private func applyTint() {
-        guard isHovering, isInteractive else {
+        guard isHovering, isInteractive, showsTint else {
             withoutAnimation { tintLayer.backgroundColor = nil }
             return
         }
@@ -177,12 +185,14 @@ struct PreviewClickLayer: NSViewRepresentable {
 
     let isInteractive: Bool
     var cursor: NSCursor = .arrow
-    let onTap: (CGPoint) -> Void
+    var showsTint = true
+    let onTap: (CGPoint, CGSize) -> Void
 
     func makeNSView(context: Context) -> PreviewClickLayerView {
         let view = PreviewClickLayerView()
         view.onTap = onTap
         view.cursor = cursor
+        view.showsTint = showsTint
         view.isInteractive = isInteractive
         return view
     }
@@ -190,6 +200,7 @@ struct PreviewClickLayer: NSViewRepresentable {
     func updateNSView(_ view: PreviewClickLayerView, context: Context) {
         view.onTap = onTap
         view.cursor = cursor
+        view.showsTint = showsTint
         view.isInteractive = isInteractive
     }
 }
