@@ -1072,6 +1072,35 @@ func saveNow() {
 
 ---
 
+### 3.19 悬停回调里写 `@Published`，会自己转成死循环
+
+「悬停 → 写状态 → 重绘 → 跟踪区重建 → AppKit 补发 `mouseEntered` → 再写状态」，
+这是一条能自己供电的环。表现不是崩溃，是**光标在箭头和 I 形之间高频闪跳**，
+或者高亮一闪一闪。`Grid` / 表格这类每轮重绘都要重新量尺寸的视图最容易复现。
+
+两个修法，第二个才治本：
+- 赋值前判等（`@Published` 赋值不判等，同值也会发 `objectWillChange`）；
+- **别把悬停状态交给 SwiftUI**：底色用平台视图自己的图层画，光标用 cursor rect 声明，
+  悬停期间零重绘，环就不存在。
+
+### 3.20 悬停改光标不能用 `NSCursor.set()`
+
+`set()` 只活到下一次鼠标移动：之后 AppKit 会按光标矩形把它复位。
+如果你的视图还声明了别的光标（或被 SwiftUI 的 `NSViewResponder` 管着），
+两边轮流设值就是闪。
+
+正确做法是在 `resetCursorRects()` 里 `addCursorRect(bounds, cursor:)`，
+让系统去维护；状态变化时 `window?.invalidateCursorRects(for: self)`。
+
+### 3.21 别用 `NSEvent.mouseEvent(with: .mouseEntered, ...)` 造悬停事件
+
+自检里想造一个悬停事件喂给 `mouseEntered(with:)`，这个调用在本机
+（Command Line Tools 构建）**直接把进程挂死**：主线程空转在事件循环，
+自检永远不出结果，日志停在上一行——看起来极像应用代码死锁，会带偏整轮排查。
+
+要验状态机，就把状态机抽成普通方法（`updateHover(_:)`）直接调；
+要验真实事件路径，就用手点。
+
 ## 附：一句话结论
 
 1. **macOS 认应用看磁盘，不看注册表。** 想让系统只认一个，磁盘上就只留一个。

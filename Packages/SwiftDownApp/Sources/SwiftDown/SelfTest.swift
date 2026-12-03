@@ -1233,6 +1233,42 @@ enum SelfTest {
             check("PV 真实点击：样例文档打开成功", false)
         }
 
+        // 9.7.6 悬停闪跳：悬停不许回 SwiftUI 改状态，光标靠 cursor rect 声明
+        //
+        // 症状：鼠标停在表格上，光标在「箭头 / I 形」之间高频闪跳。
+        // 成因是一条自激环——悬停回调写 `@Published` → 整行重绘 → 点击层重建跟踪区 →
+        // 系统补一次 `mouseEntered` → 再回调。现在悬停整条留在 AppKit（图层画底色、
+        // 光标矩形声明），一次 SwiftUI 重绘都不发生，这个环结构上不成立。
+        //
+        // 注意：不要用 `NSEvent.mouseEvent(with: .mouseEntered, windowNumber: 0, ...)` 造事件
+        // 去喂 `mouseEntered`——实测在这个环境里会直接把进程挂死（本机 CLT 构建下必现）。
+        // 状态机本身是 `updateHover(_:)`，直接调它。
+        let hoverLayer = PreviewClickLayerView()
+        hoverLayer.frame = NSRect(x: 0, y: 0, width: 300, height: 40)
+        hoverLayer.updateHover(true)
+        hoverLayer.updateHover(true)
+        check("PV 悬停不闪：进入后底色亮起", hoverLayer.isTintVisible, "底色未显示")
+        check("PV 悬停不闪：重复进入是幂等的（不会自己转成重绘死循环）",
+              hoverLayer.isHovering, "\(hoverLayer.isHovering)")
+        hoverLayer.updateHover(false)
+        check("PV 悬停不闪：移出后底色收起", !hoverLayer.isTintVisible, "底色仍在")
+
+        // 光标必须是「声明」给系统的：`NSCursor.set()` 活不过下一次鼠标移动，
+        // 就会变成箭头 ↔ I 形的来回切。
+        hoverLayer.cursor = .iBeam
+        hoverLayer.resetCursorRects()
+        check("PV 悬停不闪：可编辑块声明 I 形光标",
+              hoverLayer.declaredCursor === NSCursor.iBeam,
+              hoverLayer.declaredCursor.map { "\($0)" } ?? "nil")
+
+        hoverLayer.updateHover(true)
+        hoverLayer.isInteractive = false
+        check("PV 悬停不闪：切成只读后底色立刻收起", !hoverLayer.isTintVisible, "底色仍在")
+        hoverLayer.resetCursorRects()
+        check("PV 悬停不闪：只读块不抢光标（交还给系统选中复制）",
+              hoverLayer.declaredCursor == nil,
+              hoverLayer.declaredCursor.map { "\($0)" } ?? "nil")
+
         // 9.7.4 阅读模式就地编辑：标记识别 + 写回不丢格式
         //
         // 设计前提（ADR-22）：编辑框里放的是这一块的**原文**，标记画成透明而已。

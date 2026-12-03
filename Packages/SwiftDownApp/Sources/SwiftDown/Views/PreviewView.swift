@@ -40,9 +40,6 @@ struct PreviewView: View {
     @ObservedObject var tab: DocumentTab
     let bodySize: CGFloat
 
-    /// 悬停在哪一块（块的起始行）。只用来做很轻的底色提示 + I 形光标。
-    /// 用 `LocalState` 而不是 `@State`：本机只有 CLT，SwiftUIMacros 插件缺失，`@State` 编不过。
-    @StateObject private var hoveredLine = LocalState<Int?>(nil)
     /// 正在就地编辑的块；nil = 正常预览
     @StateObject private var editing = LocalState<EditSession?>(nil)
     /// 草稿放这里而不是编辑框内部：LazyVStack 会把滚出视口的行销毁重建，
@@ -159,26 +156,15 @@ struct PreviewView: View {
                       onEditRequest: tab.canEdit ? { caret in
                           beginEdit(block, next: next, point: nil, caretOverride: caret)
                       } : nil)
-                .background(rowHighlight(block))
                 // 代码块不给点击层：里面挂的是真 NSTextView（要能选中、要能横向滚），
                 // 盖一层就都废了；它靠双击进入编辑（见 CodeTextViewModel）。
                 .overlay {
                     if !isCodeBlock(block) {
                         PreviewClickLayer(isInteractive: tab.canEdit,
-                                          onTap: { point in handleTap(block, next: next, at: point) },
-                                          onHover: { inside in handleHover(inside, block: block) })
+                                          onTap: { point in handleTap(block, next: next, at: point) })
                     }
                 }
         }
-    }
-
-    /// 很轻的悬停底色：告诉用户「这一块能点进去改」，但不要跳出一个按钮
-    @ViewBuilder
-    private func rowHighlight(_ block: BlockNode) -> some View {
-        RoundedRectangle(cornerRadius: 6)
-            .fill(Color.accentColor.opacity(tab.canEdit && hoveredLine.value == block.sourceLine ? 0.06 : 0))
-            .padding(.horizontal, -8)
-            .padding(.vertical, -2)
     }
 
     /// 渲染态块的额外上留白（目前只有标题有）。编辑态照抄一份，块高才不会跳。
@@ -187,16 +173,6 @@ struct PreviewView: View {
             return level <= 2 ? 10 : 4
         }
         return 0
-    }
-
-    private func handleHover(_ inside: Bool, block: BlockNode) {
-        if inside {
-            hoveredLine.value = block.sourceLine
-            if tab.canEdit { NSCursor.iBeam.set() }
-        } else {
-            if hoveredLine.value == block.sourceLine { hoveredLine.value = nil }
-            NSCursor.arrow.set()
-        }
     }
 
     // MARK: - 进入编辑
@@ -267,7 +243,6 @@ struct PreviewView: View {
                                                     appearance: appearance)
         editorHeight.value = max(18, PreviewTextMetrics.height(measured, width: contentWidth.value))
         draft.value.text = source
-        hoveredLine.value = nil
         editing.value = EditSession(line: block.sourceLine,
                                     range: targetRange,
                                     appearance: appearance,
@@ -310,7 +285,6 @@ struct PreviewView: View {
 
     private func cancelActive() {
         editing.value = nil
-        hoveredLine.value = nil
     }
 
     // MARK: - 外观

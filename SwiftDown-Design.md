@@ -816,6 +816,55 @@ B 的关键配套是**光标跳过**，否则隐藏的字符会变成「看不�
    但负字距会把后一个字往左拉，文字直接叠在一起；小字号（0.1pt）才是干净的隐藏。
 
 
+#### ADR-25 悬停整条留在 AppKit，不改 SwiftUI 状态（第十九轮）
+
+用户报「预览模式鼠标放到表格框上一闪一闪的，鼠标和输入光标频繁切换」。
+
+先看症状：光标在箭头和 I 形之间高频交替。这两者分别由 `mouseEntered` / `mouseExited`
+设置，交替就等于这两个回调在来回触发。往上找，触发源是一条自激环：
+
+```
+悬停回调 → hoveredLine.value = line（@Published，赋值不判等）
+        → PreviewView 整行重绘
+        → 点击层的 NSView 重建跟踪区
+        → AppKit 补发一次 mouseEntered
+        → 悬停回调……
+```
+
+表格块最严重：`Grid` 每轮重绘都要重新量一遍尺寸，重绘链条最难自己停下来。
+（这条环还顺带踩崩过 SwiftUI 的悬停命中测试：`NSViewResponder.containsGlobalPoints`
+在 `MainActor.assumeIsolated` 里读到半途失效的响应者，`EXC_BAD_ACCESS`。）
+
+改法是把**整条悬停链路撤出 SwiftUI**：
+
+| | 旧 | 新 |
+|---|---|---|
+| 悬停底色 | SwiftUI `.background` + `@Published` 行号 | 点击层自己的 `CALayer` 子图层 |
+| 光标 | `NSCursor.set()`（活不到下一次鼠标移动） | `resetCursorRects` 里 `addCursorRect` |
+| 状态回写 | 每次进入都写 | 没有回写；`updateHover` 幂等 |
+
+好处是悬停期间**一次 SwiftUI 重绘都不会发生**，环在结构上不可能成立，
+不需要靠「判等 + 去抖」去压抑它。底色从「垫在下面」变成「盖在上面」，
+6% 强调色下差别看不出来（截图逐像素对过：白底上 `(240,248,255)`）。
+
+**跟踪区重建后补状态**：`updateTrackingAreas` 里 `DispatchQueue.main.async` 问一次
+`window.mouseLocationOutsideOfEventStream`，落到 `updateHover`。AppKit 重建跟踪区
+不会补发 `mouseEntered`，不补这一下状态会卡在「以为鼠标还在里面」。
+
+#### 本轮踩到的坑（第十九轮）
+
+1. **`NSEvent.mouseEvent(with: .mouseEntered, windowNumber: 0, ...)` 会把进程挂死**。
+   自检里想「造个悬停事件喂给 `mouseEntered`」，这个调用在本机（CLT 构建）直接卡住，
+   主线程空转在事件循环、自检永远不出结果，日志停在上一行，看起来极像应用代码死锁。
+   要验状态机就把状态机单独拆成方法（`updateHover(_:)`）直接调，别造事件。
+2. **`@Published` 赋值不判等**。`LocalState.value = x` 哪怕值没变也会发
+   `objectWillChange`。在事件回调里写它，等于给「重绘 → 再回调」这条环供电。
+3. **悬停改光标不能用 `NSCursor.set()`**。它只活到下一次鼠标移动，之后 AppKit
+   按光标矩形复位；两边轮流设值就是闪。要么 `cursor rect`，要么别动。
+4. **SwiftUI 的 `NSViewRepresentable` 在悬停命中测试里会碰平台视图**，那边出问题
+   崩的是 SwiftUI 内部栈（`NSViewResponder.containsGlobalPoints`），不是你的代码，
+   排查时容易怀疑错地方——先看「悬停回调里改了什么状态」。
+
 ---
 
 ## 五、SyncCoordinator（分屏实时预览，FR-03）

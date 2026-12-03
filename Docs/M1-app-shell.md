@@ -977,3 +977,46 @@ TextKit 2 与显式降级后的 TextKit 1 各跑一遍，数字一致。
 
 另外把 `视图构建 仅预览` 那条改成只数「可编辑」的文本视图：预览里的代码块自己也挂只读
 `NSTextView`，不筛的话拿一份带代码块的样例跑自检就会误报「仅预览里有编辑器」。
+
+---
+
+## 第十九轮：悬停时鼠标一闪一闪
+
+用户实机反馈：「预览模式我鼠标放到表格框上一闪一闪的鼠标和输入频繁切换」。
+
+### 一、为什么会闪
+
+光标在「箭头」和「I 形」之间高频交替——这两者分别由 `mouseEntered` / `mouseExited`
+设置，交替就意味着这两个回调在来回触发。触发链是一条自激环：
+
+1. 悬停回调把行号写进 `LocalState`（`@Published`，赋值不判等）
+2. `PreviewView` 整行重绘
+3. 点击层的 `NSViewRepresentable` 重建跟踪区
+4. AppKit 补发一次 `mouseEntered` → 回到 1
+
+表格块最严重：`Grid` 每轮重绘都要重新量尺寸，这条链最难自己停下来。同一条环还踩崩过
+SwiftUI 的悬停命中测试（`NSViewResponder.containsGlobalPoints` 读到半途失效的响应者）。
+
+### 二、改法：悬停彻底撤出 SwiftUI
+
+| | 改前 | 改后 |
+|---|---|---|
+| 悬停底色 | SwiftUI `.background(rowHighlight)` | 点击层自己的 `CALayer` 子图层 |
+| 光标 | `NSCursor.set()` | `resetCursorRects` + `addCursorRect` |
+| 状态回写 | 每次进入都写 `@Published` | 没有回写，`updateHover` 幂等 |
+
+悬停期间一次 SwiftUI 重绘都不发生，环在结构上不成立——不是靠判等去压，是根本没有那条路。
+底色由「垫在文字下面」变成「盖在上面」，6% 强调色下肉眼看不出差别（截图逐像素验证过）。
+
+另外补了一处：`updateTrackingAreas` 重建跟踪区时 AppKit 不会补发 `mouseEntered`，
+下一轮问一次 `window.mouseLocationOutsideOfEventStream`，把状态对齐回真实位置。
+
+### 三、自检 194 → 200
+
+- 重复进入只动作一次、底色从亮到灭（幂等性 = 环断掉的证据）
+- 可编辑块声明 I 形光标、只读块不声明（光标是「声明」，不是「设置」）
+- 切成只读时底色立刻收起，不会留下一个高亮块
+
+**踩坑记录**：自检里原本想用 `NSEvent.mouseEvent(with: .mouseEntered, windowNumber: 0, ...)`
+造事件喂给 `mouseEntered`，这个调用在本机直接挂死进程，日志停在上一行，看起来像应用死锁。
+改成把状态机抽成 `updateHover(_:)` 直接调。这条已写进「踩坑总结」3.21。
