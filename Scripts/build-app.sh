@@ -103,6 +103,20 @@ touch "$ROOT/build/.dev/.metadata_never_index"
 "$LSREGISTER" -u "$APP" >/dev/null 2>&1 || true
 "$LSREGISTER" -u "$APP_LINK" >/dev/null 2>&1 || true
 
+# 本机的 `rm -rf` 面对 `.app` bundle 会被「安全删除」成移入废纸篓（开发执行环境的行为，
+# 不是脚本干的）。于是每构建一次，~/.Trash 里就多一份 `SwiftDown HH-MM-SS.app`，
+# 身份是开发版（dev.swiftdown.app.dev）。
+#
+# 文件不归这里管（要不要清由用户决定），但要让它们别出现在聚焦与「打开方式」里：
+# 构建收尾注销这些路径的注册。注：文件还在废纸篓，系统下次扫描可能又注册回来——
+# 那属于「废纸篓该清一清了」的信号，不是这里的 bug。
+"$LSREGISTER" -dump 2>/dev/null \
+  | grep "path:" | sed 's/.*path: *//; s/ (0x[0-9a-f]*)//' \
+  | grep "/.Trash/.*SwiftDown" | sort -u \
+  | while IFS= read -r path; do
+      [ -n "$path" ] && "$LSREGISTER" -u "$path" >/dev/null 2>&1 || true
+    done
+
 echo "✓ 完成：$APP"
 echo "  快捷路径：${APP_LINK}（符号链接；已排除 Spotlight 索引并注销 LS 注册，不进启动台）"
 echo "  启动：open \"$APP\""
